@@ -33,11 +33,31 @@ vault_name() {
   echo "$name"
 }
 
-# Memories: ~/.claude/projects/<key>/memory  →  vault/projects/<name>/memory/
+# Vault dir of ONE project key's memories — unique per key, because it is synced with --delete.
+# Several keys share a vault name (dev-ha, dev-ha-git-deployer → ha). Pointing them at the same
+# dir made each one wipe the previous one's files, on every response: 398,656 trashed copies of
+# 159 files, and a cloud client too busy deleting to upload anything (2026-12-24).
+#   -<home>-dev-ha              → projects/ha/memory
+#   -<home>-dev-ha-git-deployer → projects/ha/memory-sub/dev-ha-git-deployer
+memory_dir() {
+  local key="$1" home_prefix rel name
+  home_prefix="${HOME//\//-}"
+  rel="${key#"$home_prefix"}"; rel="${rel#-}"
+  name="$(vault_name "$key")"
+  if [ "$rel" = "dev" ] || [ "$rel" = "dev-${name##*/}" ]; then
+    echo "$VAULT_DIR/projects/$name/memory"
+  else
+    echo "$VAULT_DIR/projects/$name/memory-sub/${rel:-home}"
+  fi
+}
+
+# cp only when the content differs: a blind cp re-uploads the file after every response.
+copy_if_changed() { cmp -s "$1" "$2" || cp "$1" "$2" 2>/dev/null || true; }
+
+# Memories: ~/.claude/projects/<key>/memory  →  its own mirror, see memory_dir
 for mem in "$CLAUDE_DIR"/projects/*/memory; do
   [ -d "$mem" ] || continue
-  name="$(vault_name "$(basename "$(dirname "$mem")")")"
-  vault_mem="$VAULT_DIR/projects/$name/memory"
+  vault_mem="$(memory_dir "$(basename "$(dirname "$mem")")")"
   has_real="$(find "$mem" -maxdepth 1 -name '*.md' ! -name MEMORY.md 2>/dev/null | head -1)"
   # Tombstone source (only MEMORY.md, e.g. a frozen/migrated project or one fully drained of its
   # memories): don't CREATE a vault dir for a project that never had any — but if a vault dir
@@ -49,24 +69,28 @@ for mem in "$CLAUDE_DIR"/projects/*/memory; do
   # deletes/moves (or drains entirely) must disappear from the vault too. Without it, rsync is
   # additive-only and stale copies pile up forever. Safe: nothing but the source's own .md is
   # ever expected under vault/.../memory/.
-  rsync -a --delete --exclude '.DS_Store' "$mem/" "$vault_mem/" 2>/dev/null || true
+  # diff first: macOS openrsync re-stamps identical files on every run, which wakes the cloud client.
+  # --inplace: update the file itself; the default (new file + rename) trashes the old copy.
+  diff -rq -x .DS_Store "$mem" "$vault_mem" >/dev/null 2>&1 \
+    || rsync -ac --delete --inplace --exclude '.DS_Store' "$mem/" "$vault_mem/" 2>/dev/null || true
 done
 
 # Global instructions
-[ -f "$CLAUDE_DIR/CLAUDE.md" ] && cp "$CLAUDE_DIR/CLAUDE.md" "$VAULT_DIR/CLAUDE.md" 2>/dev/null || true
+[ -f "$CLAUDE_DIR/CLAUDE.md" ] && copy_if_changed "$CLAUDE_DIR/CLAUDE.md" "$VAULT_DIR/CLAUDE.md"
 
 # ~/dev governance anchors the relocator intentionally leaves in place (the DEV_ROOT/CLAUDE.md
 # structure doc + declared DEV_ANCHOR_DIRS like perso/pro): they're exempt from quarantine AND
 # not caught by the memory loop above → they'd fall through the cracks and never reach the vault.
 # Back them up explicitly so a disk failure can't lose the one local copy.
-[ -f "$DEV_ROOT/CLAUDE.md" ] && cp "$DEV_ROOT/CLAUDE.md" "$VAULT_DIR/dev-CLAUDE.md" 2>/dev/null || true
+[ -f "$DEV_ROOT/CLAUDE.md" ] && copy_if_changed "$DEV_ROOT/CLAUDE.md" "$VAULT_DIR/dev-CLAUDE.md"
 for a in ${DEV_ANCHOR_DIRS:-}; do
   [ -d "$DEV_ROOT/$a" ] || continue
   name="$(vault_name "${DEV_ROOT//\//-}-$a")"     # perso → projects/perso, pro → projects/pro
   mkdir -p "$VAULT_DIR/projects/$name" 2>/dev/null || true
   # anchors are non-code by declaration → mirror their top-level loose files; nested git repos
   # (e.g. a symlink to a real repo) back themselves up and are skipped by -type f.
-  find "$DEV_ROOT/$a" -maxdepth 1 -type f ! -name '.DS_Store' -exec cp {} "$VAULT_DIR/projects/$name/" \; 2>/dev/null || true
+  while IFS= read -r f; do copy_if_changed "$f" "$VAULT_DIR/projects/$name/$(basename "$f")"; done \
+    < <(find "$DEV_ROOT/$a" -maxdepth 1 -type f ! -name '.DS_Store' 2>/dev/null)
 done
 
 # ── Coverage self-check — the systematic guard against "falls through the cracks" holes ───────
@@ -89,13 +113,14 @@ for a in ${DEV_ANCHOR_DIRS:-}; do
   while IFS= read -r f; do _assert "$f" "$VAULT_DIR/projects/$name/$(basename "$f")"; done \
     < <(find "$DEV_ROOT/$a" -maxdepth 1 -type f ! -name '.DS_Store' 2>/dev/null)
 done
-# Memories: any source dir holding a real memory (.md ≠ MEMORY.md) must have a non-empty mirror.
+# Memories: EVERY source file must be in its mirror. Checking only "the mirror is not empty" said
+# OK for months while the collision above left most of the memories out.
 for mem in "$CLAUDE_DIR"/projects/*/memory; do
   [ -d "$mem" ] || continue
   [ "$(find "$mem" -maxdepth 1 -name '*.md' ! -name MEMORY.md 2>/dev/null | head -1)" ] || continue
-  name="$(vault_name "$(basename "$(dirname "$mem")")")"
-  [ -n "$(find "$VAULT_DIR/projects/$name/memory" -maxdepth 1 -name '*.md' 2>/dev/null | head -1)" ] \
-    || { echo "  ⚠ UNBACKED memories: ${mem/#$HOME/\~} (expected vault/projects/$name/memory/)"; missing=1; }
+  vault_mem="$(memory_dir "$(basename "$(dirname "$mem")")")"
+  while IFS= read -r f; do _assert "$f" "$vault_mem/$(basename "$f")"; done \
+    < <(find "$mem" -maxdepth 1 -type f ! -name '.DS_Store' 2>/dev/null)
 done
 [ "$missing" -eq 0 ] && echo "  [backup] coverage OK — all durables mirrored to vault" || true
 
