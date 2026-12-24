@@ -62,6 +62,12 @@ mirrors so the vault tracks deletions. Scope it carefully — **never** put `--d
 aggregate dir (`artifacts/`) that legitimately holds vault-only files, or the backup would wipe
 them. Rule of thumb: `--delete` is for dirs that are a 1:1 copy of a single source, nothing else.
 
+We broke that rule ourselves: several project keys mapped to one `memory/` dir, so every response
+deleted and re-copied ~110 files. Result: 398,656 trashed copies of 159 files, an incomplete backup,
+and a Google Drive client that stopped uploading. Each key now has its own mirror (`memory/` for the
+main project, `memory-sub/<key>/` for the others), and `test/backup-durable.test.sh` checks that a
+second run writes nothing.
+
 ## 10. Exemptions without coverage = the "falls through the cracks" hole
 The relocator keeps `~/dev` git-only by quarantining stray non-git files — **except** a few it
 deliberately leaves in place (`DEV_ROOT/CLAUDE.md`, the `DEV_ANCHOR_DIRS` non-code anchors). The
